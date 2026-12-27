@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teleprompter Recorder</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@72,350&display=swap">
+<style>
+  :root { --bg:#161616; --panel:#1f1f1f; --line:#363636; --text:#f2f2f2; --dim:#a3a3a3; --rec:#ff3b3b; color-scheme:dark; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text); font:15px/1.45 system-ui,sans-serif;
+         display:grid; grid-template-columns:340px minmax(0,1fr); }
+  aside { padding:20px; border-right:1px solid var(--line); display:flex; flex-direction:column; gap:10px; height:100vh; position:sticky; top:0; }
+  label { font-weight:600; }
+  textarea { flex:1; min-height:180px; resize:none; padding:14px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--text); font:inherit; line-height:1.55; }
+  textarea:disabled { opacity:.55; }
+  .hint { margin:0; color:var(--dim); font-size:13px; }
+  main { padding:20px; display:flex; flex-direction:column; gap:16px; align-items:center; }
+  canvas { display:block; width:100%; max-width:calc((100vh - 170px) * 16 / 9); aspect-ratio:16/9; background:#000; border-radius:4px; }
+  .bar { width:100%; display:flex; flex-wrap:wrap; align-items:center; gap:12px 24px; }
+  .group { display:flex; align-items:center; gap:10px; }
+  button { font:inherit; font-weight:600; min-height:42px; padding:0 18px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--text); cursor:pointer; }
+  button:hover:not(:disabled) { background:#2b2b2b; }
+  button:disabled { opacity:.4; cursor:default; }
+  button.primary { background:var(--text); border-color:var(--text); color:#111; }
+  button.primary:hover:not(:disabled) { background:#fff; }
+  :focus-visible { outline:2px solid #7ab7ff; outline-offset:2px; }
+  .speed { flex:1; min-width:260px; }
+  input[type=range] { flex:1; min-width:100px; accent-color:var(--text); }
+  output, #time { font-variant-numeric:tabular-nums; white-space:nowrap; }
+  output { min-width:68px; }
+  #dot { width:10px; height:10px; border-radius:50%; background:#555; }
+  .recording #dot { background:var(--rec); }
+  meter { width:80px; }
+  #status { width:100%; margin:0; min-height:1.45em; color:var(--dim); }
+  #status.error { color:#ff9c9c; }
+  dialog { width:min(760px,92vw); padding:22px; border:1px solid var(--line); border-radius:12px; background:var(--panel); color:var(--text); }
+  dialog::backdrop { background:rgba(0,0,0,.7); }
+  dialog h2 { margin:0 0 14px; font-size:20px; }
+  dialog video { display:block; width:100%; aspect-ratio:16/9; background:#000; border-radius:6px; }
+  dialog .group { margin-top:16px; }
+  #info { margin:0 auto 0 0; }
+  @media (max-width:860px) { body { grid-template-columns:minmax(0,1fr); } aside { height:auto; position:static; border-right:0; border-bottom:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<aside>
+  <label for="script">Script</label>
+  <textarea id="script" spellcheck="true" placeholder="Paste your script here"></textarea>
+  <p class="hint">Each sentence gets its own screen. Press Enter to force a new one.</p>
+</aside>
+
+<main>
+  <canvas id="stage" width="1920" height="1080" aria-label="Teleprompter video preview"></canvas>
+  <div class="bar">
+    <div class="group">
+      <button id="start" class="primary">Start</button>
+      <button id="pause" disabled>Pause</button>
+      <button id="stop" disabled>Stop</button>
+    </div>
+    <div class="group"><span id="dot"></span><span id="time">0:00 / 0:00</span></div>
+    <div class="group speed">
+      <label for="speed">Speed</label>
+      <input id="speed" type="range" min="60" max="280" step="5" value="150">
+      <output id="wpm" for="speed"></output>
+    </div>
+    <div class="group"><label for="level">Mic</label><meter id="level" min="0" max="1" value="0"></meter></div>
+  </div>
+  <p id="status" role="status"></p>
+</main>
+
+<dialog id="save" aria-labelledby="saveTitle">
+  <h2 id="saveTitle">Save this video?</h2>
+  <video id="review" controls playsinline></video>
+  <div class="group">
+    <p id="info" class="hint"></p>
+    <button id="discard">Discard</button>
+    <button id="download" class="primary">Save video</button>
+  </div>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('stage'), ctx = canvas.getContext('2d', { alpha: false });
+
+/* Layout, measured from the reference screenshots and scaled to 1920x1080 */
+const LOOK = {
+  left: 125, maxWidth: 1700,         // near-equal left and right margins
+  fontSize: 148, lineHeight: 162, letterSpacing: -4.5,
+  baselineShift: 37,                 // middle of the baselines sits this far below centre
+  maxLines: 5,
+  spoken: 255, upcoming: 151,        // white / #979797
+};
+const FONT = `350 ${LOOK.fontSize}px Newsreader, "Iowan Old Style", Georgia, serif`;
+const FPS = 30, LEAD_IN = 0.8;       // seconds of still text before the first word
+
+const SAMPLE = `Paste your script on the left, and it turns into screens like this one.
+
+Every word lights up as you read it aloud.
+
+Use the speed bar to match your natural pace, then press Start to record.`;
+
+/* ---------- Script -> screens -> lines -> words ---------- */
+const ABBR = /^(mr|mrs|ms|dr|st|jr|sr|vs|etc|prof|gen|no|e\.g|i\.e|[a-z])\.$/i;
+const endsSentence = w => /[.!?…।。！？]["'”’)\]]*$/.test(w) && !ABBR.test(w);
+const width = words => ctx.measureText(words.join(' ')).width;
+
+function setFont() {
+  ctx.font = FONT;
+  ctx.letterSpacing = LOOK.letterSpacing + 'px';
+  ctx.textBaseline = 'alphabetic';
+}
+
+function wrap(words, max) {
+  const lines = [[]];
+  for (const w of words) {
+    const line = lines[lines.length - 1];
+    if (line.length && width([...line, w]) > max) lines.push([w]);
+    else line.push(w);
+  }
+  return lines;
+}
+
+// Narrowest width that keeps the same number of lines, so lines come out even.
+function balance(words) {
+  const count = wrap(words, LOOK.maxWidth).length;
+  let lo = Math.max(...words.map(w => width([w]))), hi = LOOK.maxWidth;
+  while (hi - lo > 4) {
+    const mid = (lo + hi) / 2;
+    if (wrap(words, mid).length > count) lo = mid; else hi = mid;
+  }
+  return wrap(words, hi);
+}
+
+// Sentences too long for one screen are divided, preferably at punctuation.
+function splitLong(words) {
+  const lines = wrap(words, LOOK.maxWidth);
+  if (lines.length <= LOOK.maxLines) return [words];
+  const limit = lines.slice(0, LOOK.maxLines).flat().length;
+  const ideal = words.length / Math.ceil(words.length / limit);
+  let best = limit, bestScore = Infinity;
+  for (let i = 1; i <= limit; i++) {
+    const score = Math.abs(i - ideal) - (/[,;:—–]["'”’)]*$/.test(words[i - 1]) ? ideal * 0.4 : 0);
+    if (score < bestScore) { bestScore = score; best = i; }
+  }
+  return [words.slice(0, best), ...splitLong(words.slice(best))];
+}
+
+// Break up anything wider than the screen, such as a long URL.
+function fitWord(word) {
+  if (width([word]) <= LOOK.maxWidth) return [word];
+  const parts = [''];
+  for (const ch of word) {
+    if (width([parts[parts.length - 1] + ch]) > LOOK.maxWidth) parts.push(ch);
+    else parts[parts.length - 1] += ch;
+  }
+  return parts;
+}
+
+let screens = [], total = 0;         // total is measured in average-length words
+
+function build(text) {
+  setFont();
+  screens = [];
+  for (const para of text.split(/\n+/)) {
+    const words = para.trim().split(/\s+/).filter(Boolean).flatMap(fitWord);
+    let sentence = [];
+    words.forEach((w, i) => {
+      sentence.push(w);
+      // Very short sentences ("Why?") stay with the next one.
+      if (i === words.length - 1 || (endsSentence(w) && sentence.length > 3)) {
+        for (const part of splitLong(sentence)) screens.push({ lines: balance(part) });
+        sentence = [];
+      }
+    });
+  }
+  // Longer words and punctuation take more time; the average stays at 1 per word.
+  const cost = w => 0.55 + 0.09 * Math.min(w.length, 14) + (endsSentence(w) ? 1 : /[,;:—–]$/.test(w) ? 0.45 : 0);
+  const all = screens.flatMap(s => s.lines.flat());
+  const mean = all.reduce((sum, w) => sum + cost(w), 0) / (all.length || 1);
+  total = 0;
+  for (const s of screens) {
+    s.start = total;
+    s.lines = s.lines.map(line => line.map((text, i) => {
+      const word = { text, x: LOOK.left + (i ? width([...line.slice(0, i), '']) : 0), at: total };
+      total += cost(text) / mean;
+      return word;
+    }));
+  }
+}
+
+/* ---------- Drawing ---------- */
+let position = -1, state = 'idle';   // idle | starting | recording | paused | saving
+
+function draw() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 1920, 1080);
+  if (!screens.length) return;
+  setFont();
+  let screen = screens[0];
+  for (const s of screens) if (s.start <= position) screen = s;
+  let y = 540 + LOOK.baselineShift - (screen.lines.length - 1) * LOOK.lineHeight / 2;
+  for (const line of screen.lines) {
+    for (const w of line) {
+      const lit = Math.min(1, Math.max(0, (position - w.at) / 0.25));
+      const c = Math.round(LOOK.upcoming + (LOOK.spoken - LOOK.upcoming) * lit);
+      ctx.fillStyle = `rgb(${c},${c},${c})`;
+      ctx.fillText(w.text, w.x, y);
+    }
+    y += LOOK.lineHeight;
+  }
+}
+
+/* ---------- Recording ---------- */
+const TYPES = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+let recorder, mic, audioCtx, analyser, samples, canvasStream, chunks = [], blob, elapsed = 0, lead = 0, last = 0, ended = false;
+
+const wpm = () => +$('speed').value;
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const say = (msg, error) => { $('status').textContent = msg; $('status').classList.toggle('error', !!error); };
+
+function refresh() {
+  const active = state === 'recording' || state === 'paused';
+  document.body.classList.toggle('recording', state === 'recording');
+  $('start').disabled = state !== 'idle' || !screens.length;
+  $('pause').disabled = $('stop').disabled = !active;
+  $('pause').textContent = state === 'paused' ? 'Resume' : 'Pause';
+  $('script').disabled = state !== 'idle';
+  $('wpm').textContent = `${wpm()} wpm`;
+  showTime();
+}
+
+function showTime() {
+  const left = LEAD_IN - lead + (total - Math.max(0, position)) / (wpm() / 60);
+  $('time').textContent = `${clock(elapsed)} / ${clock(elapsed + Math.max(0, left))}`;
+}
+
+function releaseInputs() {
+  mic?.getTracks().forEach(t => t.stop());
+  canvasStream?.getTracks().forEach(t => t.stop());
+  audioCtx?.close();
+  mic = canvasStream = audioCtx = analyser = null;
+  $('level').value = 0;
+}
+
+function reset() {
+  position = -1; elapsed = lead = 0; ended = false; state = 'idle';
+  draw(); refresh();
+}
+
+async function start() {
+  if (!window.MediaRecorder || !canvas.captureStream || !navigator.mediaDevices) {
+    return say('This browser cannot record video. Open this file in Chrome or Edge.', true);
+  }
+  state = 'starting'; refresh();
+  say('Waiting for microphone access…');
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+    audioCtx = new AudioContext();
+    analyser = audioCtx.createAnalyser();
+    samples = new Float32Array(analyser.fftSize);
+    audioCtx.createMediaStreamSource(mic).connect(analyser);
+
+    canvasStream = canvas.captureStream(FPS);
+    const mimeType = TYPES.find(t => MediaRecorder.isTypeSupported(t));
+    recorder = new MediaRecorder(new MediaStream([...canvasStream.getVideoTracks(), ...mic.getAudioTracks()]),
+      { mimeType, videoBitsPerSecond: 8e6, audioBitsPerSecond: 192e3 });
+    chunks = [];
+    recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    recorder.onstop = finish;
+    recorder.onerror = e => say(`Recording error: ${e.error?.message || 'unknown'}`, true);
+    mic.getAudioTracks()[0].onended = () => { if (state === 'recording') { pause(); say('The microphone disconnected. Press Stop to keep what you recorded.', true); } };
+    recorder.start(1000);
+  } catch (err) {
+    releaseInputs(); reset();
+    return say(err.name === 'NotAllowedError' ? 'Microphone access is blocked. Allow it in the browser’s site settings, then press Start again.'
+      : err.name === 'NotFoundError' ? 'No microphone found. Connect one, then press Start again.'
+      : `Could not start recording: ${err.message}`, true);
+  }
+  position = -1; elapsed = lead = 0; ended = false; last = performance.now();
+  state = 'recording'; refresh(); say('Recording');
+}
+
+function pause() {
+  if (state === 'recording') { recorder.pause(); state = 'paused'; say('Paused'); }
+  else if (state === 'paused') { recorder.resume(); last = performance.now(); state = 'recording'; say('Recording'); }
+  refresh();
+}
+
+function stop() {
+  if (state !== 'recording' && state !== 'paused') return;
+  state = 'saving'; refresh(); say('Preparing your video…');
+  recorder.stop();
+}
+
+function finish() {
+  releaseInputs();
+  blob = new Blob(chunks, { type: recorder.mimeType.split(';')[0] });
+  chunks = [];
+  state = 'saving'; refresh(); say('');
+  $('review').src = URL.createObjectURL(blob);
+  $('info').textContent = `1920 × 1080 · ${clock(elapsed)} · ${(blob.size / 1e6).toFixed(1)} MB · ${ext().toUpperCase()}`;
+  $('save').showModal();
+}
+
+const ext = () => blob.type.includes('mp4') ? 'mp4' : 'webm';
+
+async function save() {
+  const slug = $('script').value.trim().split(/\s+/).slice(0, 5).join('-').replace(/[^\p{L}\p{M}\p{N}-]/gu, '').toLowerCase();
+  const name = `${slug || 'teleprompter'}.${ext()}`;
+  if (window.showSaveFilePicker) {
+    try {
+      const file = await showSaveFilePicker({ suggestedName: name, types: [{ description: 'Video', accept: { [blob.type]: ['.' + ext()] } }] });
+      const out = await file.createWritable();
+      await out.write(blob);
+      await out.close();
+      return close(`Saved ${file.name}`);
+    } catch (err) {
+      if (err.name === 'AbortError') return;      // picker cancelled: keep the take
+    }
+  }
+  const a = document.createElement('a');
+  a.href = $('review').src; a.download = name; a.click();
+  $('info').textContent = 'Sent to your downloads. Once the file is there, you can close this.';
+  $('discard').textContent = 'Close';
+  downloaded = true;
+}
+
+let downloaded = false;
+function close(message) {
+  const url = $('review').src;
+  $('review').pause(); $('review').removeAttribute('src'); $('review').load();
+  URL.revokeObjectURL(url);
+  $('save').close(); $('discard').textContent = 'Discard';
+  blob = null; downloaded = false;
+  reset(); say(message);
+}
+
+/* ---------- Main loop ---------- */
+function tick(now) {
+  if (state === 'recording') {
+    const dt = (now - last) / 1000;
+    if (dt >= 1 / FPS - 0.004) {
+      last = now;
+      elapsed += dt;
+      if (lead < LEAD_IN) lead += dt;
+      else position = Math.min(total + 1, Math.max(0, position) + dt * wpm() / 60);
+      if (position >= total && !ended) { ended = true; say('End of script. Still recording, press Stop when you finish speaking.'); }
+      draw(); showTime();
+    }
+  }
+  if (analyser) {
+    analyser.getFloatTimeDomainData(samples);
+    const rms = Math.sqrt(samples.reduce((s, v) => s + v * v, 0) / samples.length);
+    $('level').value = Math.min(1, rms * 5);
+  }
+  requestAnimationFrame(tick);
+}
+
+/* ---------- Wiring ---------- */
+$('start').onclick = start;
+$('pause').onclick = pause;
+$('stop').onclick = stop;
+$('download').onclick = save;
+$('discard').onclick = () => {
+  if (downloaded) close('');
+  else if (confirm('Discard this recording? It cannot be recovered.')) close('Recording discarded');
+};
+$('save').addEventListener('cancel', e => e.preventDefault());   // Esc must not lose the take
+
+const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const recall = k => { try { return localStorage.getItem(k); } catch { return null; } };
+
+$('script').oninput = () => { build($('script').value); draw(); refresh(); store('tp-script', $('script').value); };
+$('speed').oninput = () => { refresh(); store('tp-speed', $('speed').value); };
+
+// Browsers freeze drawing in hidden tabs, so pause instead of recording a stuck picture.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && state === 'recording') { pause(); say('Paused because this tab was hidden. Press Resume to continue.'); }
+});
+addEventListener('beforeunload', e => { if (state !== 'idle' && !downloaded) e.preventDefault(); });
+
+$('script').value = recall('tp-script') ?? SAMPLE;
+$('speed').value = recall('tp-speed') ?? 150;
+function init() { build($('script').value); draw(); refresh(); }
+init();
+document.fonts.load(FONT, 'Aa').then(() => { if (state === 'idle') init(); }).catch(() => {});
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
